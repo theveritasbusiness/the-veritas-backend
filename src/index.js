@@ -10,13 +10,22 @@ import shortRoutes from "./routes/shorts.js";
 import subcategoryRoutes from "./routes/subcategories.js";
 import mediaRoutes from "./routes/media.js";
 import originalRoutes from "./routes/originals.js";
+import marketRoutes from "./routes/markets.js";
+import { startMarketsBackgroundLoop } from "./services/marketsService.js";
 import { mediaRewriteMiddleware, loadMediaMap, rewriteEnabled } from "./media/rewrite.js";
 
 dotenv.config();
 
 const app = express();
 
-app.use(compression());
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (req.path === "/markets/stream") return false;
+      return compression.filter(req, res);
+    }
+  })
+);
 
 app.use(
   cors({
@@ -50,6 +59,7 @@ app.use("/shorts", shortRoutes);
 app.use("/subcategories", subcategoryRoutes);
 app.use("/media", mediaRoutes);
 app.use("/originals", originalRoutes);
+app.use("/markets", marketRoutes);
 
 import pool from "./db.js";
 
@@ -74,6 +84,7 @@ const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, async () => {
   console.log(`Server running on port ${PORT}`);
+  startMarketsBackgroundLoop();
 
   if (rewriteEnabled()) {
     try {
