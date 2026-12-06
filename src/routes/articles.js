@@ -240,6 +240,44 @@ router.get("/", async (req, res) => {
     );
     const columns = await getArticleColumns();
 
+    const queryParams = [];
+    const where = [];
+    if (hasColumn(columns, "status")) {
+      where.push("(status IS NULL OR BTRIM(status::text) = '' OR LOWER(BTRIM(status::text)) = 'published')");
+    }
+    if (hasColumn(columns, "approved")) {
+      where.push("(approved IS NULL OR LOWER(BTRIM(approved::text)) NOT IN ('false', 'f', '0', 'no', 'n'))");
+    }
+
+    const requestedCategory = String(req.query.category || "").trim().toLowerCase();
+    if (requestedCategory && hasColumn(columns, "category")) {
+      let categories = [requestedCategory];
+      if (["market", "markets"].includes(requestedCategory)) categories = ["market", "markets"];
+      if (["business", "business, economy", "business & economy"].includes(requestedCategory)) {
+        categories = ["business", "business, economy", "business & economy"];
+      }
+      if (["science", "tech", "science & technology"].includes(requestedCategory)) {
+        categories = ["science", "tech", "science & technology"];
+      }
+      queryParams.push(categories);
+      where.push(`LOWER(BTRIM(category::text)) = ANY($${queryParams.length}::text[])`);
+    }
+
+    const requestedAuthors = String(req.query.author || "")
+      .split("|")
+      .map((author) => author.trim().toLowerCase())
+      .filter(Boolean);
+    if (requestedAuthors.length && hasColumn(columns, "author_name")) {
+      queryParams.push(requestedAuthors);
+      where.push(`LOWER(BTRIM(author_name::text)) = ANY($${queryParams.length}::text[])`);
+    }
+
+    const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+    if (isTruthy(req.query.count)) {
+      const countResult = await pool.query(`SELECT COUNT(*)::int AS count FROM articles${whereSql}`, queryParams);
+      return res.json({ count: countResult.rows[0]?.count || 0 });
+    }
+
     const isFull = isTruthy(req.query.full);
     let selectSql = "*";
 
@@ -272,14 +310,24 @@ router.get("/", async (req, res) => {
       selectSql = cardColumns.length > 0 ? cardColumns.join(", ") : "*";
     }
 
-    const limit = Number.parseInt(req.query.limit, 10);
+    const requestedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isInteger(requestedLimit) && requestedLimit > 0
+      ? Math.min(requestedLimit, 200)
+      : null;
     const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
-    let querySql = `SELECT ${selectSql} FROM articles`;
-    const queryParams = [];
+    let querySql = `SELECT ${selectSql} FROM articles${whereSql}`;
 
-    if (Number.isInteger(limit) && limit > 0) {
-      querySql += ` LIMIT $1 OFFSET $2`;
+    const orderBy = [];
+    if (hasColumn(columns, "priority")) {
+      orderBy.push("CASE WHEN priority::text ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN priority::numeric END DESC NULLS LAST");
+    }
+    if (hasColumn(columns, "published_at")) orderBy.push("published_at DESC NULLS LAST");
+    if (hasColumn(columns, "id")) orderBy.push("id DESC");
+    if (orderBy.length) querySql += ` ORDER BY ${orderBy.join(", ")}`;
+
+    if (limit) {
       queryParams.push(limit, (page - 1) * limit);
+      querySql += ` LIMIT $${queryParams.length - 1} OFFSET $${queryParams.length}`;
     }
 
     const result = await pool.query(querySql, queryParams);
@@ -335,6 +383,42 @@ router.get("/breaking", async (req, res) => {
       columns = undefined;
     }
     logArticleError("BREAKING FETCH ERROR", err, columns);
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
+router.get("/stats", async (_req, res) => {
+  try {
+    res.setHeader("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=600");
+    const columns = await getArticleColumns();
+    const where = [];
+    if (hasColumn(columns, "status")) {
+      where.push("(status IS NULL OR BTRIM(status::text) = '' OR LOWER(BTRIM(status::text)) = 'published')");
+    }
+    if (hasColumn(columns, "approved")) {
+      where.push("(approved IS NULL OR LOWER(BTRIM(approved::text)) NOT IN ('false', 'f', '0', 'no', 'n'))");
+    }
+    const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+    const categoryExpression = hasColumn(columns, "category")
+      ? "COALESCE(NULLIF(BTRIM(category::text), ''), 'Unsorted')"
+      : "'Unsorted'";
+    const result = await pool.query(`
+      SELECT ${categoryExpression} AS category,
+             COUNT(*)::int AS count
+      FROM articles${whereSql}
+      GROUP BY ${categoryExpression}
+      ORDER BY count DESC, category ASC
+    `);
+    const categories = result.rows.map((row) => ({
+      category: row.category,
+      count: Number(row.count) || 0
+    }));
+    res.json({
+      articleCount: categories.reduce((total, item) => total + item.count, 0),
+      categories
+    });
+  } catch (error) {
+    console.error("ARTICLE STATS FETCH ERROR:", error?.message || error);
     res.status(500).json({ error: "Database error" });
   }
 });
@@ -662,3 +746,4 @@ router.put("/:id", requireAuth, async (req, res) => {
 });
 
 export default router;
+
