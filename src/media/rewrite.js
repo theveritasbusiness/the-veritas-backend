@@ -11,9 +11,28 @@ const URL_RE = /https?:\/\/res\.cloudinary\.com\/[^\s"'\\<>)\]]+/g;
 let byUrl = new Map();
 let byPublicId = new Map();
 let loaded = false;
+let lastLoadAttempt = 0;
+let inflightLoad = null;
+const RETRY_INTERVAL_MS = 30_000;
 
 export function rewriteEnabled() {
-  return process.env.MEDIA_REWRITE === "on";
+  // Default ON so unmigrated Cloudinary URLs (which return 401) are always
+  // served from R2/CDN. Set MEDIA_REWRITE=off to roll back immediately.
+  return String(process.env.MEDIA_REWRITE || "on").trim().toLowerCase() !== "off";
+}
+
+function ensureMediaMapLoaded() {
+  if (loaded || inflightLoad) return;
+  const now = Date.now();
+  if (now - lastLoadAttempt < RETRY_INTERVAL_MS) return;
+  lastLoadAttempt = now;
+  inflightLoad = loadMediaMap()
+    .catch((err) => {
+      console.error("Media map retry failed; passing through:", err.message);
+    })
+    .finally(() => {
+      inflightLoad = null;
+    });
 }
 
 // .../<cloud>/<resource_type>/<delivery>/[transforms/][v123/]<public_id>.<ext>
@@ -100,7 +119,10 @@ export function mediaRewriteMiddleware(req, res, next) {
 
   res.json = (body) => {
     try {
-      if (!loaded) return original(body);
+      if (!loaded) {
+        ensureMediaMapLoaded();
+        return original(body);
+      }
       return original(rewriteDeep(body));
     } catch (err) {
       console.error("MEDIA REWRITE ERROR:", err);

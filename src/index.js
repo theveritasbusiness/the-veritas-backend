@@ -48,8 +48,8 @@ app.use(
 
 app.use(express.json());
 
-// Rewrites Cloudinary URLs to the CDN on the way out. No-op unless MEDIA_REWRITE=on,
-// so the cutover and its rollback are both a single environment variable.
+// Rewrites Cloudinary URLs to the CDN on the way out. Defaults to ON unless
+// MEDIA_REWRITE=off so the cutover and its rollback are both a single env var.
 app.use(mediaRewriteMiddleware);
 
 app.use("/articles", articleRoutes);
